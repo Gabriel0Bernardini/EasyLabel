@@ -161,8 +161,8 @@ class LabelingGUI:
 
         tk.Label(
             class_edit_frame,
-            text="Clique direito/duplo na lista para trocar",
-            font=("Helvetica", 8),
+            text="Clique e arraste o mouse na box da lista para trocar a classe",
+            font=("Helvetica", 7), 
             fg="#888888",
             anchor="w"
         ).pack(fill="x")
