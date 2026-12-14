@@ -37,6 +37,7 @@ class LabelingGUI:
         self.boxes_before_drag = None
         self.undo_stack = []
         self.current_cursor = None
+        self._class_popup_menu = None
         self.last_backspace_time = 0.0
         self.zoom_factor = 1.0
         self.display_offset = [0, 0]  # [x, y]
@@ -144,16 +145,43 @@ class LabelingGUI:
         self.counter_label.grid(row=0, column=8, sticky="e", padx=5)
 
         # ===================== LISTBOX (LATERAL) =====================
-        self.box_listbox = tk.Listbox(self.right_frame, width=30)
-        self.box_listbox.pack(side="left", fill="y", expand=False)
+        class_edit_frame = tk.Frame(self.right_frame, padx=4, pady=4)
+        class_edit_frame.pack(side="top", fill="x")
 
-        scrollbar = tk.Scrollbar(self.right_frame, orient="vertical")
+        tk.Label(class_edit_frame, text="Classe da BB selecionada:", anchor="w").pack(fill="x")
+        self.box_class_var = tk.StringVar(value="")
+        self.box_class_selector = ttk.Combobox(
+            class_edit_frame,
+            textvariable=self.box_class_var,
+            values=self.labels_list,
+            state="disabled"
+        )
+        self.box_class_selector.pack(fill="x", pady=(2, 2))
+        self.box_class_selector.bind("<<ComboboxSelected>>", self.on_change_box_class_combobox)
+
+        tk.Label(
+            class_edit_frame,
+            text="Clique e arraste o mouse na box da lista para trocar a classe",
+            font=("Helvetica", 7), 
+            fg="#888888",
+            anchor="w"
+        ).pack(fill="x")
+
+        listbox_frame = tk.Frame(self.right_frame)
+        listbox_frame.pack(side="top", fill="both", expand=True)
+
+        self.box_listbox = tk.Listbox(listbox_frame, width=30, exportselection=False)
+        self.box_listbox.pack(side="left", fill="both", expand=True)
+
+        scrollbar = tk.Scrollbar(listbox_frame, orient="vertical")
         scrollbar.config(command=self.box_listbox.yview)
         scrollbar.pack(side="right", fill="y")
 
         self.box_listbox.config(yscrollcommand=scrollbar.set)
 
         self.box_listbox.bind("<<ListboxSelect>>", self.on_select_listbox)
+        self.box_listbox.bind("<Button-3>", self.on_listbox_context_menu)
+        self.box_listbox.bind("<Double-Button-1>", self.on_listbox_context_menu)
 
         # ===================== BINDS =====================
         self.canvas.bind("<ButtonPress-1>", self.on_button_press)
@@ -625,9 +653,12 @@ class LabelingGUI:
             self.selected_box = None
             self.canvas.delete("all")
             self.box_listbox.delete(0, tk.END)
+            self._sync_box_class_selector()
             self.root.title("AutoLabeler – Todas as imagens foram excluídas")
             self.update_counter()
             return
+
+        self.selected_box = None
 
         # Garante que index esteja dentro dos limites
         self.index = max(0, min(self.index, len(self.img_files) - 1))
@@ -786,14 +817,22 @@ class LabelingGUI:
         self.redraw_canvas_boxes()
 
 
-    def refresh_listbox(self):
-        self.box_listbox.delete(0, tk.END)
-        for i, (x1, y1, x2, y2, class_id) in enumerate(self.boxes):
-            label_name = self.labels_list[class_id]
-            self.box_listbox.insert(tk.END, f"{i+1}: {label_name} ({x1},{y1})-({x2},{y2})")
-        
+    def _sync_box_class_selector(self):
+        """Sincroniza o combobox da barra lateral com a classe da bounding box selecionada."""
+        if not hasattr(self, "box_class_selector"):
+            return
+        if self.selected_box is not None and 0 <= self.selected_box < len(self.boxes):
+            class_id = self.boxes[self.selected_box][4]
+            label_name = self.labels_list[class_id] if 0 <= class_id < len(self.labels_list) else ""
+            self.box_class_var.set(label_name)
+            self.box_class_selector.config(state="readonly")
+        else:
+            self.box_class_var.set("")
+            self.box_class_selector.config(state="disabled")
+
+    def _update_listbox_highlight(self):
+        """Atualiza o destaque visual da listbox sem recriar os itens."""
         try:
-        # reseta estilos (pode falhar em alguns temas, por isso try/except)
             for i in range(len(self.boxes)):
                 self.box_listbox.itemconfig(i, bg="white", fg="black")
         except Exception:
@@ -802,15 +841,95 @@ class LabelingGUI:
         if self.selected_box is not None and 0 <= self.selected_box < len(self.boxes):
             self.box_listbox.selection_clear(0, tk.END)
             self.box_listbox.selection_set(self.selected_box)
-            # itemconfig para destacar com cor mais acinzentada
+            self.box_listbox.see(self.selected_box)
             try:
                 self.box_listbox.itemconfig(self.selected_box, bg="#d9d9d9")
             except Exception:
-                # alguns temas não permitem itemconfig; a selection já dá um destaque padrão
                 pass
         else:
-            # limpa seleção se nada estiver selecionado
             self.box_listbox.selection_clear(0, tk.END)
+
+    def refresh_listbox(self):
+        self.box_listbox.delete(0, tk.END)
+        for i, (x1, y1, x2, y2, class_id) in enumerate(self.boxes):
+            label_name = self.labels_list[class_id] if 0 <= class_id < len(self.labels_list) else f"Classe {class_id}"
+            self.box_listbox.insert(tk.END, f"{i+1}: {label_name} ({x1},{y1})-({x2},{y2})")
+
+        self._update_listbox_highlight()
+        self._sync_box_class_selector()
+
+    def change_box_class(self, box_idx, new_class_id):
+        """Altera a classe de uma bounding box específica, registrando para Ctrl+Z e salvamento."""
+        if not (0 <= box_idx < len(self.boxes)):
+            return
+        if not (0 <= new_class_id < len(self.labels_list)):
+            return
+
+        x1, y1, x2, y2, old_cid = self.boxes[box_idx]
+        if old_cid == new_class_id:
+            return
+
+        self.push_undo()
+        self.boxes[box_idx] = (x1, y1, x2, y2, new_class_id)
+        self.selected_box = box_idx
+        self.dirty = True
+
+        self.redraw_canvas_boxes()
+        self.refresh_listbox()
+
+        if self.autosave:
+            self.save_current()
+
+    def on_change_box_class_combobox(self, event=None):
+        """Altera a classe da bounding box selecionada através do combobox da barra lateral."""
+        if self.selected_box is None or not (0 <= self.selected_box < len(self.boxes)):
+            return
+        new_label = self.box_class_var.get()
+        if new_label in self.labels_list:
+            new_cid = self.labels_list.index(new_label)
+            self.change_box_class(self.selected_box, new_cid)
+        self.canvas.focus_set()
+
+    def on_listbox_context_menu(self, event):
+        """Abre um menu rápido de seleção de classe ao clicar com botão direito ou duplo na lista."""
+        idx = self.box_listbox.nearest(event.y)
+        if idx < 0 or idx >= len(self.boxes):
+            return
+        bbox = self.box_listbox.bbox(idx)
+        if not bbox:
+            return
+        _, item_y, _, item_h = bbox
+        if not (item_y <= event.y <= item_y + item_h):
+            return
+
+        self.selected_box = idx
+        self._update_listbox_highlight()
+        self._sync_box_class_selector()
+        self.redraw_canvas_boxes()
+
+        if getattr(self, "_class_popup_menu", None) is not None:
+            try:
+                self._class_popup_menu.destroy()
+            except Exception:
+                pass
+
+        menu = tk.Menu(self.root, tearoff=0)
+        self._class_popup_menu = menu
+        current_cid = self.boxes[idx][4]
+        for cid, label_name in enumerate(self.labels_list):
+            prefix = "✓ " if cid == current_cid else "   "
+            menu.add_command(
+                label=f"{prefix}{label_name}",
+                command=lambda b_idx=idx, c_id=cid: self._apply_class_from_menu(b_idx, c_id)
+            )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _apply_class_from_menu(self, box_idx, new_cid):
+        self.change_box_class(box_idx, new_cid)
+        self.canvas.focus_set()
 
     
     def _find_clicked_box(self, canvas_x, canvas_y):
@@ -1195,6 +1314,8 @@ class LabelingGUI:
         #pega o índice da caixa selecionada
         idx = sel[0]
         self.selected_box = idx  #armazena a referência para uso posterior (ex: exclusão)
+        self._update_listbox_highlight()
+        self._sync_box_class_selector()
         self.redraw_canvas_boxes()
 
 
